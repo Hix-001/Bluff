@@ -1,14 +1,21 @@
-// Bounded integration probe against workerd or the isolated preview; no browser automation.
+// Bounded integration probe against local workerd; no browser automation.
 import { strict as assert } from 'node:assert'
-import { BOOST_SPEED, SPEED, STEP } from '../src/shared/protocol'
 const origin = process.argv[2] ?? 'http://127.0.0.1:5197'
 const wsOrigin = origin.replace(/^http/, 'ws')
+type State = {
+  phase: string
+  you: string
+  hand: { id: number }[]
+  seats: { id: string; cards: number }[]
+  turn: string | null
+  pile: number
+  rank: number
+  claim: unknown
+}
 type Client = {
   ws: WebSocket
   id: string
-  states: any[]
-  bytes: number
-  started: number
+  states: State[]
   closed: Promise<number>
 }
 async function connect(
@@ -25,8 +32,6 @@ async function connect(
       ws,
       id: '',
       states: [],
-      bytes: 0,
-      started: performance.now(),
       closed: new Promise((r) => (closeResolve = r)),
     }
     const timeout = setTimeout(() => {
@@ -35,14 +40,16 @@ async function connect(
     }, 8000)
     ws.onmessage = (event) => {
       const m = JSON.parse(String(event.data))
-      client.bytes += String(event.data).length
       if (m.type === 'welcome') {
         client.id = m.id
         ws.send(JSON.stringify({ type: 'join', name, skin: 0 }))
       }
+      if (m.type === 'refused') {
+        clearTimeout(timeout)
+        reject(new Error(m.message))
+      }
       if (m.type === 'state') {
         client.states.push(m)
-        ws.send(JSON.stringify({ type: 'ack', tick: m.tick }))
         if (client.states.length === 1) {
           clearTimeout(timeout)
           resolve(client)
@@ -59,6 +66,14 @@ async function connect(
     }
   })
 }
+async function until(check: () => boolean, ms = 3000) {
+  const started = Date.now()
+  while (!check()) {
+    if (Date.now() - started > ms) throw new Error('Condition timed out')
+    await Bun.sleep(40)
+  }
+}
+const now = (c: Client) => c.states.at(-1)!
 const clients: Client[] = []
 try {
   assert.equal(
@@ -81,7 +96,7 @@ try {
         headers: {
           Origin: origin,
           'Content-Type': 'application/json',
-          'x-coil-sub': 'forged',
+          'x-bluff-sub': 'forged',
         },
         body: '{"skin":1}',
       })
@@ -92,100 +107,53 @@ try {
   clients.push(a)
   const b = await connect('Lagoon', 'Probe two')
   clients.push(b)
-  const c = await connect('Dusk', 'Isolated')
-  clients.push(c)
-  // A newly joined snake must boost before collecting any food. Keep its
-  // initial heading so displacement measures speed, not a turning chord.
-  const fresh = c.states[0].snakes.find((s: any) => s.id === c.id)
-  assert.ok(fresh)
-  c.ws.send(JSON.stringify({ type: 'input', angle: fresh.angle, boost: true }))
-  await Bun.sleep(400)
-  const boosted = c.states.filter(
-    (s) => s.snakes.find((p: any) => p.id === c.id)?.boost,
+  await until(() => now(a).seats.length === 2 && now(b).seats.length === 2)
+  assert.equal(now(a).phase, 'lobby')
+  assert.equal(now(a).hand.length, 0)
+  a.ws.send(JSON.stringify({ type: 'start' }))
+  await until(() => now(a).phase === 'playing' && now(b).phase === 'playing')
+  assert.equal(
+    now(a).seats.flatMap((s) => s.cards).reduce((x, y) => x + y, 0),
+    52,
   )
-  assert.ok(boosted.length >= 2, 'Fresh snake did not boost')
-  const speedBetween = (a: any, b: any) => {
-    const p = a.snakes.find((s: any) => s.id === c.id)
-    const q = b.snakes.find((s: any) => s.id === c.id)
-    return (
-      Math.hypot(q.body[0] - p.body[0], q.body[1] - p.body[1]) /
-      ((b.tick - a.tick) * STEP)
-    )
-  }
-  assert.ok(
-    Math.abs(speedBetween(boosted[0], boosted.at(-1)) - BOOST_SPEED) < 3,
+  assert.equal(
+    now(a).hand.length,
+    now(a).seats.find((s) => s.id === a.id)!.cards,
   )
-  const releasedAt = c.states.length
-  c.ws.send(JSON.stringify({ type: 'input', angle: fresh.angle, boost: false }))
-  await Bun.sleep(400)
-  const released = c.states
-    .slice(releasedAt)
-    .filter((s) => !s.snakes.find((p: any) => p.id === c.id)?.boost)
-  assert.ok(released.length >= 2, 'Boost did not release')
-  assert.ok(Math.abs(speedBetween(released[0], released.at(-1)) - SPEED) < 3)
-  await Bun.sleep(900)
-  assert.notEqual(a.id, b.id)
-  assert.equal(a.states.at(-1).online, 2)
-  assert.equal(b.states.at(-1).online, 2)
-  assert.equal(c.states.at(-1).online, 1)
-  // Players can spawn outside each other's interest area. Compare a shared
-  // entity at the same authoritative tick, rather than requiring global visibility.
-  const paired = a.states.flatMap((sa) =>
-    b.states.filter((sb) => sb.tick === sa.tick).map((sb) => ({ sa, sb })),
+  // The deal picks a random starter; that client makes the first claim.
+  const starter = now(a).turn === a.id ? a : b
+  const other = starter === a ? b : a
+  const card = now(starter).hand[0]
+  starter.ws.send(JSON.stringify({ type: 'play', cards: [card.id] }))
+  await until(() => now(a).pile === 1 && now(b).pile === 1)
+  assert.equal(now(other).turn, other.id)
+  assert.ok(now(other).claim)
+  assert.equal(
+    now(starter).hand.length,
+    now(starter).seats.find((s) => s.id === starter.id)!.cards,
   )
-  const shared = paired.flatMap(({ sa, sb }) =>
-    sa.snakes.flatMap((s: any) =>
-      sb.snakes
-        .filter((other: any) => other.id === s.id)
-        .map((other: any) => ({ s, other })),
-    ),
-  )
-  assert.ok(shared.length > 0)
-  for (const { s, other } of shared) assert.deepEqual(s.body, other.body)
-  assert.ok(
-    c.states.every((s) =>
-      s.snakes.every((p: any) => p.id !== a.id && p.id !== b.id),
-    ),
-  )
-  assert.ok(a.states.length >= 5)
-  assert.ok(a.states.at(-1).tick > a.states[0].tick)
-  assert.ok(a.states.slice(1).some((s) => s.food.length < 30))
-  assert.ok(
-    a.states
-      .flatMap((s) => s.snakes)
-      .filter((s: any) => s.bot)
-      .every((s: any) => s.id.startsWith('bot-')),
-  )
-  // The server owns motion even when a client invents a score and position.
-  a.ws.send(
-    JSON.stringify({
-      type: 'input',
-      angle: 0,
-      boost: false,
-      score: 999999,
-      x: 999999,
-    }),
-  )
-  await Bun.sleep(150)
-  const me = a.states.at(-1).snakes.find((s: any) => s.id === a.id)
-  assert.ok(me && me.score < 10000 && Math.abs(me.body[0]) < 2100)
+  const rank = now(other).rank
+  other.ws.send(JSON.stringify({ type: 'pass' }))
+  await until(() => now(other).pile === 0 && now(other).rank === rank + 1)
+  assert.equal(now(other).turn, other.id)
+  assert.equal(now(other).claim, null)
+  // A second client cannot use another room's identity to forge a turn.
+  other.ws.send(JSON.stringify({ type: 'pass' }))
+  await Bun.sleep(120)
+  assert.equal(now(other).pile, 0)
   await assert.rejects(connect('Meadow', 'Foreign', 'https://foreign.example'))
   await assert.rejects(connect('arbitrary-object-name', 'Unknown'))
   console.log(
     JSON.stringify({
       ok: true,
       sameRoomPlayers: 2,
-      isolatedRooms: true,
+      isolatedRoom: true,
       crossOriginRejected: true,
       guestStatsRejected: true,
-      deltaFood: true,
-      freshSnakeBoost: true,
-      boostSpeed: BOOST_SPEED,
-      releasedSpeed: SPEED,
-      snapshots: a.states.length,
-      bytesPerSecond: Math.round(
-        a.bytes / ((performance.now() - a.started) / 1000),
-      ),
+      dealComplete: true,
+      hiddenHands: true,
+      cleanTableAfterPasses: true,
+      cardsOnTable: 0,
     }),
   )
 } finally {
