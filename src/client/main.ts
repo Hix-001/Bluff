@@ -1,9 +1,16 @@
 import '@fontsource-variable/dm-sans'
 import '@fontsource-variable/space-grotesk'
 import './style.css'
-import { Renderer } from './renderer'
-import { ROOMS, SKINS, validSkin } from '../shared/protocol'
-import type { Profile, Result, Snapshot } from '../shared/protocol'
+import {
+  PLAY_LIMIT,
+  RANKS,
+  ROOMS,
+  SKINS,
+  SUITS,
+  rankName,
+  validSkin,
+} from '../shared/protocol'
+import type { Card, GameState, Profile } from '../shared/protocol'
 
 const icons = {
   arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
@@ -13,10 +20,11 @@ const icons = {
   mute: '<path d="m11 5-6 4H2v6h3l6 4V5Zm5 4 6 6m0-6-6 6"/>',
   link: '<path d="m10 13 4-4m-7 1-2 2a4 4 0 0 0 6 6l2-2m-2-8 2-2a4 4 0 0 1 6 6l-2 2"/>',
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
-  bolt: '<path d="m13 2-8 12h6l-1 8 9-12h-6l1-8Z"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.2 1-1.2 2M12 17h.01"/>',
   trophy:
     '<path d="M8 3h8v6a4 4 0 0 1-8 0V3Zm0 2H4v3a4 4 0 0 0 4 4m8-7h4v3a4 4 0 0 1-4 4m-4 1v6m-4 2h8"/>',
-  mouse: '<rect x="6" y="2" width="12" height="20" rx="6"/><path d="M12 6v4"/>',
+  cards:
+    '<rect x="8" y="3" width="12" height="17" rx="2"/><path d="M16 7h.01M4 7v12a2 2 0 0 0 2 2h9"/>',
 }
 const icon = (name: keyof typeof icons) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`
@@ -34,76 +42,132 @@ function store(key: string, value: unknown) {
     localStorage.setItem(key, JSON.stringify(value))
   } catch {}
 }
-let skin = stored('coil-skin', 0)
+
+let skin = stored('bluff-skin', 0)
 if (!validSkin(skin)) skin = 0
-let localBest = stored('coil-best', 0),
-  profile: Profile | null = null,
-  user: { name: string } | null = null
+let soundEnabled = stored('bluff-sound', false)
+let profile: Profile | null = null
+let user: { name: string } | null = null
 let room: string = new URL(location.href).searchParams.get('room') ?? ROOMS[0]
 if (!(ROOMS as readonly string[]).includes(room)) room = ROOMS[0]
-let socket: WebSocket | null = null,
-  mode: 'menu' | 'connecting' | 'playing' | 'ended' = 'menu',
-  paused = false
-let soundEnabled = stored('coil-sound', false),
-  audio: AudioContext | null = null,
-  lastSound = 0
+let socket: WebSocket | null = null
+let mode: 'menu' | 'connecting' | 'game' = 'menu'
+let state: GameState | null = null
+let selected = new Set<number>()
+let audio: AudioContext | null = null
 let roomCounts: { name: string; online: number; capacity: number }[] = []
 let connectionTimeout: ReturnType<typeof setTimeout> | null = null
-let mouseBoost = false,
-  keyBoost = false,
-  boostPointer: number | null = null
 
 $('#app').innerHTML = `
-  <canvas id="arena" tabindex="-1" aria-label="Multiplayer snake arena"></canvas>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="Coil home"><img src="/favicon.svg" alt=""/><span>coil</span></a>
-    <div class="account"><button class="text-button" id="account" hidden></button><a class="text-button" id="signin" href="/auth/freebuff/signin?returnTo=/" hidden>Sign in with Freebuff ${icon('arrow')}</a></div>
+    <a class="brand" href="/" aria-label="Bluff home"><img src="/favicon.svg" alt=""/><span>bluff</span></a>
+    <div class="top-actions">
+      <button id="rules" class="icon-button" aria-label="How to play" title="How to play">${icon('help')}</button>
+      <button id="sound" class="icon-button" aria-label="Enable sound" aria-pressed="false"></button>
+      <button id="account" class="text-button" hidden></button>
+      <a class="text-button" id="signin" href="/auth/freebuff/signin?returnTo=/" hidden>Sign in ${icon('arrow')}</a>
+    </div>
   </header>
+
   <main id="menu" class="menu">
-    <div class="wordmark" aria-label="Coil">coil<span class="wordmark-dot"></span></div>
+    <div class="wordmark" aria-label="Bluff">bluff<span class="wordmark-dot"></span></div>
+    <p class="tagline">A card game of nerve. Lie well.</p>
     <form id="join-form" class="join-form">
-      <div class="skin-picker" role="group" aria-label="Snake color">${SKINS.map((s, i) => `<button type="button" class="swatch ${i === skin ? 'selected' : ''}" style="--swatch:${s.main}" data-skin="${i}" aria-label="${s.name}" aria-pressed="${i === skin}" title="${s.name}"><span></span></button>`).join('')}</div>
+      <div class="skin-picker" role="group" aria-label="Your color">${SKINS.map((s, i) => `<button type="button" class="swatch ${i === skin ? 'selected' : ''}" style="--swatch:${s.main}" data-skin="${i}" aria-label="${s.name}" aria-pressed="${i === skin}" title="${s.name}"><span></span></button>`).join('')}</div>
       <label class="sr-only" for="name">Your name</label><input id="name" maxlength="18" placeholder="Your name" autocomplete="nickname" spellcheck="false" />
-      <button id="play" class="primary" type="submit"><span>Play</span>${icon('arrow')}</button>
-      <div class="room-row"><span class="live-dot"></span><label for="room" class="sr-only">Arena</label><select id="room">${ROOMS.map((r) => `<option value="${r}" ${r === room ? 'selected' : ''}>${r}</option>`).join('')}</select>${icon('chevron')}<span id="population"></span></div>
+      <div class="hero-actions">
+        <button id="play-button" class="primary" type="submit"><span>Create Match</span>${icon('arrow')}</button>
+        <button id="join-button" class="secondary" type="button"><span>Join Match</span>${icon('arrow')}</button>
+      </div>
+      <div class="room-row"><span class="live-dot"></span><label for="room" class="sr-only">Room</label><select id="room">${ROOMS.map((r) => `<option value="${r}" ${r === room ? 'selected' : ''}>${r}</option>`).join('')}</select>${icon('chevron')}<span id="population"></span></div>
       <p id="error" class="error" role="alert" hidden></p>
     </form>
-    <div id="personal-best" class="personal-best" hidden>${icon('trophy')}<span></span></div>
+    <button id="menu-invite" class="text-button invite-link">Invite a friend ${icon('link')}</button>
   </main>
-  <section id="hud" class="hud" aria-label="Game status" hidden>
-    <div class="score-panel"><span class="muted">Length</span><strong id="score">24</strong><span id="rank" class="muted"></span></div>
-    <div class="arena-label"><span class="live-dot"></span><span id="room-label"></span><span id="online"></span><button id="invite" class="icon-button" aria-label="Copy invite link" title="Copy invite link">${icon('link')}</button></div>
-    <div class="leaderboard"><div class="board-heading"><span>Leaderboard</span><span id="ping"></span></div><ol id="leaders"></ol></div>
-    <button id="leave" class="icon-button leave" aria-label="Leave arena" title="Leave arena">${icon('close')}</button>
-    <div class="boost-hint"><kbd>Space</kbd><span>Boost</span></div>
-    <div id="joystick" aria-hidden="true"><i></i></div><button id="boost" aria-label="Boost">${icon('bolt')}</button>
+
+  <section id="game" class="game" hidden aria-label="Bluff table">
+    <div class="table">
+      <div class="table-head">
+        <div class="room-label"><span class="live-dot"></span><span id="room-label"></span><span id="online"></span></div>
+        <div id="rank-display" class="rank-display" hidden><span>Round rank</span><strong id="rank">Twos</strong></div>
+        <button id="leave" class="icon-button" aria-label="Leave the table" title="Leave the table">${icon('close')}</button>
+      </div>
+      <div id="seats" class="seats"></div>
+      <div id="center" class="center">
+        <div id="pile" class="pile"></div>
+        <div id="claim" class="claim" aria-live="polite"></div>
+        <div id="lobby-controls" class="lobby-controls" hidden>
+          <p id="lobby-note" class="muted"></p>
+          <button id="start" class="primary"><span>Start game</span>${icon('arrow')}</button>
+          <div class="lobby-links">
+            <button id="add-bot" class="text-button">Add a bot</button>
+            <button id="remove-bot" class="text-button" hidden>Remove a bot</button>
+          </div>
+        </div>
+      </div>
+      <ol id="log" class="log" aria-live="polite"></ol>
+    </div>
+    <footer class="hand-bar">
+      <div class="hand-head"><span>Your hand</span><span id="turn-hint"></span></div>
+      <div id="hand" class="hand" role="group" aria-label="Your cards"></div>
+      <div class="actions">
+        <button id="challenge" class="challenge" disabled>Bluff!</button>
+        <button id="card-play" class="primary" disabled><span>Play</span></button>
+        <button id="pass" class="text-button" disabled>Pass</button>
+      </div>
+    </footer>
   </section>
-  <div class="bottom-bar" id="menu-footer"><div class="controls-hint"><span>${icon('mouse')} Steer</span><span><kbd>Space</kbd> Boost</span></div><button id="sound" class="icon-button" aria-label="Enable sound" aria-pressed="false"></button><button id="menu-invite" class="text-button invite-link">Invite a friend ${icon('link')}</button></div>
-  <section class="overlay" id="result" role="dialog" aria-modal="true" aria-labelledby="result-title" hidden><div class="result-card"><div class="result-orbit">${icon('trophy')}</div><h1 id="result-title">Nice run.</h1><div class="result-score" id="result-score"></div><div class="result-stats"><span><strong id="result-kills"></strong> Knockouts</span><span><strong id="result-time"></strong> Time</span></div><span class="record" id="record" hidden>New personal best</span><button id="again" class="primary">Play again ${icon('arrow')}</button><button id="back" class="text-button">Back to lobby</button><p id="save-status" class="muted"></p></div></section>
-  <section class="overlay" id="leave-dialog" role="dialog" aria-modal="true" aria-labelledby="leave-title" hidden><div class="compact-card"><h2 id="leave-title">Leave the arena?</h2><button id="stay" class="primary">Keep playing</button><button id="confirm-leave" class="text-button">Leave</button></div></section>
-  <section class="overlay" id="profile-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-name" hidden><div class="compact-card"><button id="close-profile" class="icon-button close-dialog" aria-label="Close profile">${icon('close')}</button><h2 id="profile-name"></h2><div class="profile-stats" id="profile-stats"></div><form action="/auth/freebuff/signout" method="post"><button type="submit" class="text-button">Sign out</button></form></div></section>
+
+  <section class="overlay" id="result" role="dialog" aria-modal="true" aria-labelledby="result-title" hidden>
+    <div class="result-card">
+      <div class="result-orbit">${icon('trophy')}</div>
+      <h1 id="result-title">Hand over.</h1>
+      <p id="result-text" class="result-text"></p>
+      <div class="result-stats" id="result-stats"></div>
+      <button id="again" class="primary"><span>Play again</span>${icon('arrow')}</button>
+      <button id="back" class="text-button">Back to lobby</button>
+    </div>
+  </section>
+
+  <section class="overlay" id="rules-dialog" role="dialog" aria-modal="true" aria-labelledby="rules-title" hidden>
+    <div class="result-card rules-card">
+      <button id="close-rules" class="icon-button close-dialog" aria-label="Close rules">${icon('close')}</button>
+      <h2 id="rules-title">How to play</h2>
+      <ol class="rules">
+        <li>One 52-card deck is dealt to every player.</li>
+        <li>On your turn, put 1 to 4 cards face down and call them the round rank.</li>
+        <li>You may lie. Any other player can shout <strong>Bluff</strong> on the last play.</li>
+        <li>Caught lying? You take the whole table. Wrong call? The caller takes it.</li>
+        <li>If everyone else passes, the table is cleared and the rank goes up.</li>
+        <li>Be the first to empty your hand to win.</li>
+      </ol>
+      <button id="rules-got" class="primary">Got it</button>
+    </div>
+  </section>
+
   <div id="toast" class="toast" role="status" hidden></div>
 `
-const renderer = new Renderer($('#arena'))
-renderer.skin = skin
-function updateBoost() {
-  renderer.input.boost =
-    (mouseBoost || keyBoost || boostPointer !== null) && !paused
-  send({ type: 'input', ...renderer.input })
-}
-function releaseBoost() {
-  mouseBoost = false
-  keyBoost = false
-  boostPointer = null
-  renderer.input.boost = false
-}
-$('#name').setAttribute('value', stored('coil-name', ''))
+
+$('#name').setAttribute('value', stored('bluff-name', ''))
+
 function updateBest() {
-  const best = Math.max(localBest, profile?.best ?? 0)
-  $('#personal-best').hidden = !best
-  $('#personal-best span').textContent = `Best ${best.toLocaleString()}`
+  const stats = $('#result-stats')
+  stats.replaceChildren()
+  if (!profile) return
+  for (const [label, value] of [
+    ['Wins', profile.wins],
+    ['Games', profile.games],
+  ] as const) {
+    const box = document.createElement('div')
+    const strong = document.createElement('strong')
+    const span = document.createElement('span')
+    strong.textContent = value.toLocaleString()
+    span.textContent = label
+    box.append(strong, span)
+    stats.append(box)
+  }
 }
-updateBest()
+
 function tone(frequency: number, duration = 0.08) {
   if (!soundEnabled) return
   try {
@@ -112,26 +176,19 @@ function tone(frequency: number, duration = 0.08) {
     const oscillator = audio.createOscillator(),
       gain = audio.createGain(),
       now = audio.currentTime
-    oscillator.type = 'sine'
+    oscillator.type = 'triangle'
     oscillator.frequency.setValueAtTime(frequency, now)
     oscillator.frequency.exponentialRampToValueAtTime(
-      frequency * 1.35,
+      frequency * 1.3,
       now + duration,
     )
-    gain.gain.setValueAtTime(0.025, now)
+    gain.gain.setValueAtTime(0.03, now)
     gain.gain.exponentialRampToValueAtTime(0.0001, now + duration)
     oscillator.connect(gain)
     gain.connect(audio.destination)
     oscillator.start(now)
     oscillator.stop(now + duration)
   } catch {}
-}
-renderer.onCollect = () => {
-  const now = performance.now()
-  if (now - lastSound > 100) {
-    lastSound = now
-    tone(520 + Math.random() * 230)
-  }
 }
 function soundUI() {
   $('#sound').innerHTML = icon(soundEnabled ? 'sound' : 'mute')
@@ -144,7 +201,7 @@ function soundUI() {
 soundUI()
 $('#sound').onclick = () => {
   soundEnabled = !soundEnabled
-  store('coil-sound', soundEnabled)
+  store('bluff-sound', soundEnabled)
   soundUI()
   tone(440)
 }
@@ -155,33 +212,28 @@ function toast(text: string) {
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
     $('#toast').hidden = true
-  }, 2800)
+  }, 2600)
 }
 function chooseSkin(next: number) {
   skin = next
-  renderer.skin = skin
-  store('coil-skin', skin)
+  store('bluff-skin', skin)
   document.querySelectorAll<HTMLButtonElement>('[data-skin]').forEach((b) => {
-    const selected = Number(b.dataset.skin) === skin
-    b.classList.toggle('selected', selected)
-    b.setAttribute('aria-pressed', String(selected))
+    const on = Number(b.dataset.skin) === skin
+    b.classList.toggle('selected', on)
+    b.setAttribute('aria-pressed', String(on))
   })
+  if (user && state)
+    void fetch('/api/skin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skin }),
+    }).catch(() => {})
 }
 document.querySelectorAll<HTMLButtonElement>('[data-skin]').forEach(
   (b) =>
     (b.onclick = () => {
       chooseSkin(Number(b.dataset.skin))
-      tone(330 + skin * 55)
-      if (user)
-        void fetch('/api/skin', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ skin }),
-        })
-          .then((r) => {
-            if (!r.ok) toast('Couldn’t save your color. Try again.')
-          })
-          .catch(() => toast('Couldn’t save your color. Try again.'))
+      tone(360 + skin * 40)
     }),
 )
 async function session() {
@@ -204,13 +256,15 @@ async function session() {
     }
     if (profile && validSkin(profile.skin)) chooseSkin(profile.skin)
     updateBest()
-  } catch {
-    /* Guest play does not depend on account availability. */
-  }
+  } catch {}
 }
 void session()
+$('#account').onclick = () => {
+  if (!profile) return
+  toast(`${user?.name ?? 'You'}: ${profile.wins} wins in ${profile.games} games`)
+}
 async function population() {
-  if (mode === 'playing' || document.hidden) return
+  if (mode === 'game' || document.hidden) return
   try {
     const r = await fetch('/api/rooms')
     if (r.ok) {
@@ -223,7 +277,7 @@ async function population() {
 }
 function renderPopulation() {
   const p = roomCounts.find((r) => r.name === room)
-  $('#population').textContent = p ? `${p.online} online` : ''
+  $('#population').textContent = p ? `${p.online} of ${p.capacity} seated` : ''
 }
 void population()
 const populationTimer = setInterval(population, 15000)
@@ -241,54 +295,63 @@ async function invite() {
     toast('Copy the address bar to invite a friend')
   }
 }
-$('#invite').onclick = invite
 $('#menu-invite').onclick = invite
 function send(value: unknown) {
-  if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount < 4096)
-    socket.send(JSON.stringify(value))
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value))
 }
 function disconnect() {
   if (connectionTimeout) clearTimeout(connectionTimeout)
   const old = socket
   socket = null
   old?.close(1000, 'Leaving')
-  releaseBoost()
 }
-function lobby() {
+function enterGame() {
+  mode = 'game'
+  if (connectionTimeout) clearTimeout(connectionTimeout)
+  $('#menu').hidden = true
+  $('#game').hidden = false
+  $('.topbar').classList.add('playing')
+  tone(300, 0.2)
+}
+function backToMenu(message?: string) {
   mode = 'menu'
   disconnect()
-  renderer.active = false
-  renderer.clear()
-  paused = false
+  state = null
+  selected.clear()
+  $('#game').hidden = true
   $('#menu').hidden = false
-  $('#menu-footer').hidden = false
-  $('#hud').hidden = true
   $('#result').hidden = true
-  $('#leave-dialog').hidden = true
-  $('#play').removeAttribute('disabled')
-  $('#play span').textContent = 'Play'
+  $('#rules-dialog').hidden = true
   $('.topbar').classList.remove('playing')
+  setJoinBusy(false)
+  if (message) {
+    $('#error').textContent = message
+    $('#error').hidden = false
+  }
   updateBest()
   void population()
   void session()
-  $('#play').focus()
+  $('#name').focus()
 }
-function fail(message: string) {
-  lobby()
-  $('#error').textContent = message
-  $('#error').hidden = false
+function setJoinBusy(busy: boolean, active?: 'create' | 'join') {
+  const create = $<HTMLButtonElement>('#play-button')
+  const join = $<HTMLButtonElement>('#join-button')
+  create.disabled = busy
+  join.disabled = busy
+  create.querySelector('span')!.textContent =
+    busy && active === 'create' ? 'Creating…' : 'Create Match'
+  join.querySelector('span')!.textContent =
+    busy && active === 'join' ? 'Joining…' : 'Join Match'
 }
-function play() {
-  if (mode === 'connecting' || mode === 'playing') return
+function play(source: 'create' | 'join' = 'create') {
+  if (mode === 'connecting' || mode === 'game') return
   disconnect()
-  renderer.clear()
   $('#error').hidden = true
   $('#result').hidden = true
-  const name = $<HTMLInputElement>('#name').value.trim() || 'Wanderer'
-  store('coil-name', name)
+  const name = $<HTMLInputElement>('#name').value.trim() || 'Player'
+  store('bluff-name', name)
   mode = 'connecting'
-  $('#play').setAttribute('disabled', '')
-  $('#play span').textContent = 'Joining…'
+  setJoinBusy(true, source)
   const url = new URL('/api/play', location.origin)
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
   url.searchParams.set('room', room)
@@ -296,7 +359,7 @@ function play() {
   socket = ws
   connectionTimeout = setTimeout(() => {
     if (socket === ws && mode === 'connecting')
-      fail('Couldn’t reach the arena. Try again.')
+      backToMenu('Could not reach the table. Try again.')
   }, 10000)
   ws.onmessage = (event) => {
     if (socket !== ws) return
@@ -306,306 +369,329 @@ function play() {
     } catch {
       return
     }
-    if (m.type === 'welcome') {
-      renderer.id = m.id
-      send({ type: 'join', name, skin })
-    }
-    if (m.type === 'state') {
-      send({ type: 'ack', tick: m.tick })
-      if (mode === 'connecting') {
-        if (connectionTimeout) clearTimeout(connectionTimeout)
-        mode = 'playing'
-        renderer.active = true
-        renderer.pointer.active = false
-        $('#menu').hidden = true
-        $('#menu-footer').hidden = true
-        $('#hud').hidden = false
-        $('#arena').focus({ preventScroll: true })
-        $('.topbar').classList.add('playing')
-        $('#room-label').textContent = room
-        tone(240, 0.2)
-      }
-      if (mode !== 'playing') return
-      renderer.receive(m as Snapshot)
-      updateHud(m as Snapshot)
-    } else if (m.type === 'ended' && mode === 'playing') ended(m)
+    if (m.type === 'welcome') send({ type: 'join', name, skin })
+    else if (m.type === 'state') receive(m as GameState)
+    else if (m.type === 'refused') backToMenu(m.message ?? 'The table is not open.')
     else if (m.type === 'pong')
-      $('#ping').textContent =
-        `${Math.max(1, Math.round(performance.now() - m.at))} ms`
-    else if (m.type === 'save-error')
-      $('#save-status').textContent = 'Stats couldn’t be saved.'
+      $('#online').title = `${Math.max(1, Math.round(performance.now() - m.at))} ms`
+    else if (m.type === 'save-error') toast('Your stats could not be saved.')
   }
-  ws.onclose = (event) => {
-    if (socket === ws && (mode === 'playing' || mode === 'connecting'))
-      fail(
-        event.code === 1013
-          ? 'Connection is too slow. Try again.'
-          : 'Connection lost. Join the arena again.',
-      )
+  ws.onclose = () => {
+    if (socket === ws && (mode === 'game' || mode === 'connecting'))
+      backToMenu('Connection lost. Take a seat again.')
   }
   ws.onerror = () => {
-    if (socket === ws) fail('Arena unavailable or full. Try another arena.')
+    if (socket === ws) backToMenu('Table unavailable or full. Try another room.')
   }
 }
 $('#join-form').onsubmit = (e) => {
   e.preventDefault()
-  play()
+  play('create')
 }
-$('#again').onclick = play
-$('#back').onclick = lobby
-function ended(result: Result) {
-  mode = 'ended'
-  releaseBoost()
-  $('#hud').hidden = true
-  $('#leave-dialog').hidden = true
-  paused = false
-  const record = result.score > Math.max(localBest, profile?.best ?? 0)
-  localBest = Math.max(localBest, result.score)
-  store('coil-best', localBest)
-  $('#result-score').textContent = result.score.toLocaleString()
-  $('#result-kills').textContent = String(result.kills)
-  $('#result-time').textContent =
-    `${Math.floor(result.seconds / 60)}:${String(result.seconds % 60).padStart(2, '0')}`
-  $('#record').hidden = !record
-  $('#result').hidden = false
-  $('#save-status').textContent = ''
-  $('#again').focus()
-  tone(170, 0.28)
-  // Leave the socket briefly so a failed durable stats write can be reported.
-  const endedSocket = socket
-  setTimeout(() => {
-    if (mode === 'ended' && socket === endedSocket) disconnect()
-  }, 5000)
+$('#join-button').onclick = () => play('join')
+$('#again').onclick = () => send({ type: 'again' })
+$('#back').onclick = () => backToMenu()
+$('#leave').onclick = () => backToMenu()
+$('#start').onclick = () => send({ type: 'start' })
+$('#add-bot').onclick = () => send({ type: 'add-bot' })
+$('#remove-bot').onclick = () => send({ type: 'remove-bot' })
+function openRules() {
+  $('#rules-dialog').hidden = false
+  $('#rules-got').focus()
 }
-let lastHud = 0
-function updateHud(state: Snapshot) {
-  const me = state.snakes.find((s) => s.id === renderer.id)
-  if (me) {
-    $('#score').textContent = me.score.toLocaleString()
-    $('#hud').classList.toggle('is-boosting', me.boost)
+$('#rules').onclick = openRules
+$('#rules-got').onclick = () => {
+  $('#rules-dialog').hidden = true
+}
+$('#close-rules').onclick = () => {
+  $('#rules-dialog').hidden = true
+}
+
+function receive(next: GameState) {
+  const previous = state
+  state = next
+  if (mode === 'connecting') enterGame()
+  for (const id of selected)
+    if (!next.hand.some((c) => c.id === id)) selected.delete(id)
+  render()
+  const latest = next.log.at(-1)
+  if (latest && latest !== previous?.log.at(-1)) {
+    const caught = latest.includes('Caught') || latest.includes('Honest')
+    tone(caught ? (latest.includes('Caught') ? 560 : 260) : 420)
   }
-  if (performance.now() - lastHud < 250) return
-  lastHud = performance.now()
-  const rank = state.leaders.findIndex((s) => s.id === renderer.id)
-  $('#rank').textContent =
-    rank >= 0 ? `#${rank + 1} of ${state.total}` : `${state.total} in arena`
-  $('#online').textContent = `${state.online} online`
-  const list = $('#leaders')
-  list.replaceChildren()
-  state.leaders.forEach((s, i) => {
-    const li = document.createElement('li')
-    if (s.id === renderer.id) li.className = 'is-me'
-    const position = document.createElement('span')
-    position.className = 'position'
-    position.textContent = String(i + 1)
+  if (next.phase === 'ended' && previous?.phase !== 'ended') showResult()
+  if (next.phase !== 'ended') $('#result').hidden = true
+}
+
+function seatName(id: string) {
+  return state?.seats.find((s) => s.id === id)?.name ?? 'Player'
+}
+function renderSeats(s: GameState) {
+  const seats = $('#seats')
+  seats.replaceChildren()
+  for (const seat of s.seats) {
+    const el = document.createElement('div')
+    el.className = 'seat'
+    if (seat.turn) el.classList.add('turn')
+    if (seat.id === s.you) el.classList.add('you')
+    if (seat.bot) el.classList.add('bot')
+    if (!seat.connected && !seat.bot) el.classList.add('offline')
+    el.style.setProperty('--seat', SKINS[seat.skin].main)
     const dot = document.createElement('i')
-    dot.style.backgroundColor = SKINS[s.skin].main
-    const name = document.createElement('span')
-    name.className = 'player-name'
-    name.textContent = s.name
-    const value = document.createElement('span')
-    value.className = 'player-score'
-    value.textContent = s.score.toLocaleString()
-    li.append(position, dot, name)
-    if (s.bot) {
-      const badge = document.createElement('small')
-      badge.textContent = 'bot'
-      li.append(badge)
+    dot.className = 'seat-dot'
+    const text = document.createElement('div')
+    const name = document.createElement('strong')
+    name.textContent = seat.name
+    const meta = document.createElement('span')
+    meta.textContent =
+      s.phase === 'lobby'
+        ? seat.host
+          ? 'host'
+          : 'ready'
+        : `${seat.cards} card${seat.cards === 1 ? '' : 's'}`
+    text.append(name, meta)
+    el.append(dot, text)
+    if (seat.turn && s.phase === 'playing') {
+      const tag = document.createElement('em')
+      tag.textContent = seat.id === s.you ? 'your turn' : 'turn'
+      el.append(tag)
     }
-    li.append(value)
-    list.append(li)
-  })
-}
-function askLeave() {
-  if (mode !== 'playing') return
-  paused = true
-  releaseBoost()
-  $('#leave-dialog').hidden = false
-  $('#stay').focus()
-}
-$('#leave').onclick = askLeave
-$('#stay').onclick = () => {
-  paused = false
-  $('#leave-dialog').hidden = true
-  $('#arena').focus({ preventScroll: true })
-}
-$('#confirm-leave').onclick = lobby
-$('#account').onclick = async () => {
-  await session()
-  if (!user || !profile) return
-  $('#profile-name').textContent = user.name
-  const stats = $('#profile-stats')
-  stats.replaceChildren()
-  for (const [label, value] of [
-    ['Best', profile.best],
-    ['Games', profile.games],
-    ['Knockouts', profile.kills],
-  ] as const) {
-    const row = document.createElement('div'),
-      n = document.createElement('strong'),
-      l = document.createElement('span')
-    n.textContent = value.toLocaleString()
-    l.textContent = label
-    row.append(n, l)
-    stats.append(row)
+    seats.append(el)
   }
-  $('#profile-dialog').hidden = false
-  $('#close-profile').focus()
+  if (s.phase === 'lobby') {
+    const empty = document.createElement('div')
+    empty.className = 'seat empty'
+    empty.textContent = s.seats.length < 2 ? 'Waiting for players' : 'Seat open'
+    seats.append(empty)
+  }
 }
-$('#close-profile').onclick = () => {
-  $('#profile-dialog').hidden = true
-  $('#account').focus()
+function renderPile(s: GameState) {
+  const pile = $('#pile')
+  pile.replaceChildren()
+  const backs = Math.min(s.pile, 5)
+  for (let i = 0; i < backs; i++) {
+    const card = document.createElement('i')
+    card.className = 'card-back'
+    card.style.setProperty('--i', String(i))
+    pile.append(card)
+  }
+  if (!s.pile) {
+    const empty = document.createElement('span')
+    empty.className = 'pile-empty'
+    empty.textContent = s.phase === 'lobby' ? '52 cards' : 'Table empty'
+    pile.append(empty)
+  } else {
+    const total = document.createElement('span')
+    total.className = 'pile-count'
+    total.textContent = `${s.pile} on the table`
+    pile.append(total)
+  }
+  const rank = $('#rank-display')
+  rank.hidden = s.phase === 'lobby'
+  $('#rank').textContent = rankName(s.rank)
+  const claim = $('#claim')
+  claim.replaceChildren()
+  if (s.claim && s.phase === 'playing') {
+    const line = document.createElement('p')
+    line.className = 'claim-line'
+    const strong = document.createElement('strong')
+    strong.textContent = s.claim.name
+    line.append(strong)
+    line.append(
+      ` says ${s.claim.count} card${s.claim.count === 1 ? '' : 's'} as ${rankName(s.claim.rank)}`,
+    )
+    const hint = document.createElement('span')
+    hint.className = 'claim-hint'
+    hint.textContent = s.canChallenge
+      ? 'Suspect a lie? Call it.'
+      : s.turn === s.you
+        ? 'Your turn. Play or pass.'
+        : 'Waiting for the next play.'
+    claim.append(line, hint)
+  } else if (s.phase === 'lobby') {
+    const line = document.createElement('p')
+    line.className = 'claim-line'
+    line.textContent =
+      s.seats.length >= 2
+        ? 'Everyone seated? Start the game.'
+        : 'Two players start a game.'
+    claim.append(line)
+  } else if (s.phase === 'ended') {
+    const line = document.createElement('p')
+    line.className = 'claim-line'
+    line.textContent = `${s.winner?.name ?? 'Someone'} won this hand.`
+    claim.append(line)
+  } else if (s.phase === 'playing') {
+    const line = document.createElement('p')
+    line.className = 'claim-line'
+    line.textContent =
+      s.turn === s.you
+        ? `Your turn. Play 1–4 cards as ${rankName(s.rank)}.`
+        : `Waiting for ${seatName(s.turn ?? '')} to play.`
+    const hint = document.createElement('span')
+    hint.className = 'claim-hint'
+    hint.textContent = `The table is clear. The rank is ${rankName(s.rank).toLowerCase()}.`
+    claim.append(line, hint)
+  }
+  const controls = $('#lobby-controls')
+  controls.hidden = s.phase !== 'lobby'
+  if (s.phase === 'lobby') {
+    const host = s.host === s.you
+    $('#lobby-note').textContent = host
+      ? 'You are the host. Fill the table with friends or bots.'
+      : `Waiting for ${seatName(s.host ?? '')} to start.`
+    $('#start').hidden = !host
+    $('#add-bot').hidden = !host
+    $('#remove-bot').hidden = !host || !s.seats.some((x) => x.bot)
+    ;($('#start') as HTMLButtonElement).disabled = s.seats.length < 2
+    ;($('#add-bot') as HTMLButtonElement).disabled =
+      s.seats.length >= s.capacity
+  }
 }
-window.addEventListener('pointermove', (e) => {
-  if (e.pointerType === 'touch' || paused) return
-  renderer.pointer = { x: e.clientX, y: e.clientY, active: true }
-  if (mouseBoost && !(e.buttons & 1)) {
-    mouseBoost = false
-    updateBoost()
+function renderHand(s: GameState) {
+  const hand = $('#hand')
+  hand.replaceChildren()
+  for (const card of s.hand) {
+    const el = document.createElement('button')
+    el.type = 'button'
+    el.className = 'card'
+    if (card.suit === 1 || card.suit === 2) el.classList.add('red')
+    if (selected.has(card.id)) el.classList.add('picked')
+    el.setAttribute('aria-pressed', String(selected.has(card.id)))
+    el.setAttribute(
+      'aria-label',
+      `${RANKS[card.rank]} of ${['spades', 'hearts', 'diamonds', 'clubs'][card.suit]}`,
+    )
+    const corner = document.createElement('span')
+    corner.className = 'corner'
+    corner.textContent = RANKS[card.rank]
+    const suitSmall = document.createElement('i')
+    suitSmall.textContent = SUITS[card.suit]
+    corner.append(suitSmall)
+    const pip = document.createElement('span')
+    pip.className = 'pip'
+    pip.textContent = SUITS[card.suit]
+    el.append(corner, pip)
+    el.onclick = () => toggleCard(card)
+    hand.append(el)
   }
-})
-$('#arena').addEventListener('pointerdown', (e) => {
-  if (
-    e.pointerType !== 'touch' &&
-    e.button === 0 &&
-    mode === 'playing' &&
-    !paused
-  ) {
-    e.preventDefault()
-    $('#arena').focus({ preventScroll: true })
-    $('#arena').setPointerCapture(e.pointerId)
-    mouseBoost = true
-    updateBoost()
+  if (s.phase === 'playing' && !s.hand.length) {
+    const empty = document.createElement('span')
+    empty.className = 'muted'
+    empty.textContent = 'No cards left.'
+    hand.append(empty)
   }
-})
-window.addEventListener('blur', () => {
-  releaseBoost()
-  keys.clear()
-  send({ type: 'input', ...renderer.input })
-})
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    releaseBoost()
-    keys.clear()
-    send({ type: 'input', ...renderer.input })
+  const mine = s.phase === 'playing' && s.turn === s.you
+  const playButton = $<HTMLButtonElement>('#card-play')
+  playButton.hidden = s.phase !== 'playing'
+  playButton.disabled = !mine || selected.size === 0
+  playButton.querySelector('span')!.textContent = selected.size
+    ? `Play ${selected.size} as ${rankName(s.rank)}`
+    : 'Play cards'
+  const pass = $<HTMLButtonElement>('#pass')
+  pass.hidden = s.phase !== 'playing'
+  pass.disabled = !mine || !s.claim
+  const challenge = $<HTMLButtonElement>('#challenge')
+  challenge.hidden = s.phase !== 'playing'
+  challenge.disabled = !s.canChallenge
+  challenge.textContent = s.claim?.count
+    ? `Bluff! (${s.claim.count})`
+    : 'Bluff!'
+  $('#turn-hint').textContent =
+    s.phase === 'lobby'
+      ? ''
+      : s.phase === 'ended'
+        ? ''
+        : mine
+          ? 'Your turn'
+          : `${seatName(s.turn ?? '')}’s turn`
+}
+function renderLog(s: GameState) {
+  const log = $('#log')
+  log.replaceChildren()
+  for (const line of s.log.slice(-3)) {
+    const li = document.createElement('li')
+    li.textContent = line
+    log.append(li)
   }
-})
-const keys = new Set<string>()
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') {
-    const dialog = document.querySelector<HTMLElement>('.overlay:not([hidden])')
-    if (dialog) {
-      const focusable = [
-        ...dialog.querySelectorAll<HTMLElement>('button, a, input, select'),
-      ].filter((el) => !el.hasAttribute('disabled'))
-      const first = focusable[0],
-        last = focusable.at(-1)
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault()
-        last?.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault()
-        first?.focus()
-      }
-    }
+}
+function render() {
+  if (!state) return
+  const s = state
+  $('#room-label').textContent = room
+  $('#online').textContent = `${s.seats.length} of ${s.capacity} seated`
+  $('#game').classList.toggle('is-lobby', s.phase === 'lobby')
+  document.querySelector<HTMLElement>('.hand-bar')!.hidden =
+    s.phase === 'lobby'
+  renderSeats(s)
+  renderPile(s)
+  renderHand(s)
+  renderLog(s)
+}
+function toggleCard(card: Card) {
+  if (!state || state.phase !== 'playing') return
+  if (state.turn !== state.you) {
+    toast('Wait for your turn.')
+    return
   }
-  if (e.key === 'Escape') {
-    if (!$('#profile-dialog').hidden) {
-      $('#profile-dialog').hidden = true
+  if (selected.has(card.id)) selected.delete(card.id)
+  else {
+    if (selected.size >= PLAY_LIMIT) {
+      toast(`You can play up to ${PLAY_LIMIT} cards.`)
       return
     }
-    if (paused) {
-      paused = false
-      $('#leave-dialog').hidden = true
-      $('#arena').focus({ preventScroll: true })
-    } else askLeave()
+    selected.add(card.id)
   }
-  if (mode !== 'playing' || paused || e.target instanceof HTMLInputElement)
-    return
-  if ([' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key))
-    e.preventDefault()
-  keys.add(e.key.toLowerCase())
-  if ((e.code === 'Space' || e.key === ' ') && !e.repeat) {
-    keyBoost = true
-    updateBoost()
-  }
-})
-window.addEventListener('keyup', (e) => {
-  keys.delete(e.key.toLowerCase())
-  if (e.code === 'Space' || e.key === ' ') {
-    keyBoost = false
-    updateBoost()
-  }
-})
-const inputTimer = setInterval(() => {
-  if (mode !== 'playing') return
-  const x =
-    Number(keys.has('arrowright') || keys.has('d')) -
-    Number(keys.has('arrowleft') || keys.has('a'))
-  const y =
-    Number(keys.has('arrowdown') || keys.has('s')) -
-    Number(keys.has('arrowup') || keys.has('w'))
-  if ((x || y) && !paused) {
-    renderer.pointer.active = false
-    renderer.input.angle = Math.atan2(y, x)
-  }
-  send({
-    type: 'input',
-    angle: renderer.input.angle,
-    boost: renderer.input.boost && !paused && !document.hidden,
-  })
-}, 50)
-const pingTimer = setInterval(() => {
-  if (mode === 'playing') send({ type: 'ping', at: performance.now() })
-}, 2500)
-const joystick = $('#joystick')
-let touchId: number | null = null,
-  origin = { x: 0, y: 0 }
-$('#arena').addEventListener('pointerdown', (e) => {
-  if (e.pointerType !== 'touch' || mode !== 'playing' || paused) return
-  touchId = e.pointerId
-  origin = { x: e.clientX, y: e.clientY }
-  renderer.pointer.active = false
-  joystick.style.left = `${origin.x}px`
-  joystick.style.top = `${origin.y}px`
-  joystick.classList.add('visible')
-  $('#arena').setPointerCapture(e.pointerId)
-})
-$('#arena').addEventListener('pointermove', (e) => {
-  if (e.pointerId !== touchId) return
-  const x = e.clientX - origin.x,
-    y = e.clientY - origin.y,
-    d = Math.hypot(x, y),
-    limit = Math.min(1, 34 / Math.max(d, 1))
-  if (d > 5) renderer.input.angle = Math.atan2(y, x)
-  $('#joystick i').style.transform = `translate(${x * limit}px, ${y * limit}px)`
-})
-function releaseTouch(e: PointerEvent) {
-  if (e.pointerId === touchId) {
-    touchId = null
-    joystick.classList.remove('visible')
-  }
-  if (e.pointerId === boostPointer) boostPointer = null
-  if (e.pointerType !== 'touch' && !(e.buttons & 1)) mouseBoost = false
-  updateBoost()
+  tone(300 + selected.size * 60, 0.05)
+  renderHand(state)
 }
-window.addEventListener('pointerup', releaseTouch)
-window.addEventListener('pointercancel', releaseTouch)
-$('#arena').addEventListener('lostpointercapture', releaseTouch)
-$('#boost').addEventListener('pointerdown', (e) => {
-  e.preventDefault()
-  boostPointer = e.pointerId
-  updateBoost()
-  $('#boost').setPointerCapture(e.pointerId)
+function showResult() {
+  if (!state) return
+  const won = state.winner?.id === state.you
+  $('#result-title').textContent = won ? 'You win.' : 'Hand over.'
+  $('#result-text').textContent = won
+    ? 'You played every card. Nice nerve.'
+    : `${state.winner?.name ?? 'Someone'} played every card.`
+  const isHost = state.host === state.you
+  $('#again').hidden = !isHost
+  $('#back').textContent = isHost ? 'Back to lobby' : 'Leave the table'
+  updateBest()
+  $('#result').hidden = false
+  if (won) {
+    tone(520, 0.16)
+    setTimeout(() => tone(680, 0.2), 120)
+  } else tone(190, 0.3)
+  if (isHost) $('#again').focus()
+  else $('#back').focus()
+}
+$('#card-play').onclick = () => {
+  if (!state || state.turn !== state.you || !selected.size) return
+  send({ type: 'play', cards: [...selected] })
+}
+$('#pass').onclick = () => {
+  if (!state || state.turn !== state.you) return
+  send({ type: 'pass' })
+}
+$('#challenge').onclick = () => send({ type: 'challenge' })
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (!$('#rules-dialog').hidden) {
+      $('#rules-dialog').hidden = true
+      return
+    }
+    if (mode === 'game') backToMenu()
+  }
+  if (e.key === 'Enter' && mode === 'game' && !$('#card-play').hidden)
+    $('#card-play').click()
 })
+const pingTimer = setInterval(() => {
+  if (mode === 'game') send({ type: 'ping', at: performance.now() })
+}, 5000)
 window.addEventListener('pagehide', () => {
   disconnect()
-  renderer.destroy()
   clearInterval(populationTimer)
-  clearInterval(inputTimer)
   clearInterval(pingTimer)
 })
-// A browser history restoration must restart sockets, input timers and rendering.
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) location.reload()
 })
