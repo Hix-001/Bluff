@@ -29,6 +29,17 @@ function getAuth(env: Env, origin: string) {
     }
   return cached.auth
 }
+// A TLS proxy ends https before the Worker, so the request URL can say http.
+// Trust the browser Origin only when it names the same host as the request.
+function sameHostOrigin(request: Request) {
+  const url = new URL(request.url)
+  const claimed = request.headers.get('origin')
+  try {
+    if (claimed && new URL(claimed).host === request.headers.get('host'))
+      return claimed
+  } catch {}
+  return url.origin
+}
 const json = (body: unknown, status = 200) =>
   Response.json(body, {
     status,
@@ -44,7 +55,7 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
-    const origin = env.APP_ORIGIN ?? new URL(request.url).origin
+    const origin = env.APP_ORIGIN ?? sameHostOrigin(request)
     const auth = getAuth(env, origin)
     const handle = async (request: Request) => {
       const url = new URL(request.url)
@@ -107,8 +118,8 @@ export default {
           return json({ error: 'Unknown arena' }, 404)
         const user = auth ? await auth.getUser(request) : null
         const headers = new Headers(request.headers)
-        headers.delete('x-coil-sub')
-        if (user) headers.set('x-coil-sub', user.sub)
+        headers.delete('x-bluff-sub')
+        if (user) headers.set('x-bluff-sub', user.sub)
         return env.ARENA.get(env.ARENA.idFromName(room)).fetch(
           new Request(request, { headers }),
         )
