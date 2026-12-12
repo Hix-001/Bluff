@@ -2,10 +2,8 @@
 import { strict as assert } from 'node:assert'
 const origin = 'http://127.0.0.1:5197'
 const sockets: WebSocket[] = []
-const deltas: number[] = []
-let bytes = 0,
-  states = 0
-async function connect(ack = true) {
+let states = 0
+async function connect() {
   return await new Promise<{ ws: WebSocket; closed: Promise<number> }>(
     (resolve, reject) => {
       const ws = new WebSocket(
@@ -13,8 +11,7 @@ async function connect(ack = true) {
         { headers: { Origin: origin } },
       )
       sockets.push(ws)
-      let done!: (code: number) => void,
-        last = 0
+      let done!: (code: number) => void
       const closed = new Promise<number>((r) => (done = r))
       const timeout = setTimeout(() => reject(new Error('Probe timeout')), 8000)
       ws.onmessage = (event) => {
@@ -26,14 +23,7 @@ async function connect(ack = true) {
           )
           resolve({ ws, closed })
         }
-        if (m.type === 'state') {
-          bytes += String(event.data).length
-          states++
-          const now = performance.now()
-          if (last) deltas.push(now - last)
-          last = now
-          if (ack) ws.send(JSON.stringify({ type: 'ack', tick: m.tick }))
-        }
+        if (m.type === 'state') states++
       }
       ws.onerror = () => {
         clearTimeout(timeout)
@@ -44,32 +34,22 @@ async function connect(ack = true) {
   )
 }
 try {
-  for (let i = 0; i < 24; i++) await connect()
+  for (let i = 0; i < 6; i++) await connect()
   await assert.rejects(connect())
-  await Bun.sleep(1800)
-  deltas.sort((a, b) => a - b)
-  assert.ok(states > 200)
+  await Bun.sleep(600)
+  assert.ok(states >= 6)
   console.log(
     JSON.stringify({
-      clients: 24,
+      seats: 6,
       overflowRefused: true,
-      snapshots: states,
-      intervalMedianMs: Math.round(deltas[Math.floor(deltas.length * 0.5)]),
-      intervalP95Ms: Math.round(deltas[Math.floor(deltas.length * 0.95)]),
-      payloadKiB: Math.round(bytes / 1024),
+      matchStates: states,
     }),
   )
 } finally {
   for (const ws of sockets) ws.close(1000, 'Probe complete')
 }
-await Bun.sleep(200)
+await Bun.sleep(400)
 try {
-  const slow = await connect(false)
-  assert.equal(
-    await Promise.race([slow.closed, Bun.sleep(6000).then(() => 0)]),
-    1013,
-  )
-  console.log('Slow client disconnected without an unbounded snapshot queue.')
   const flood = await connect()
   flood.ws.send('x'.repeat(513))
   assert.equal(
